@@ -209,20 +209,16 @@ var IndiceDocs = {
     var clave = normalizarClaveDoc_(nombre);
     if (clave === '' || (tipo !== 'OA' && tipo !== 'COA')) return;
 
-    var idx = this.cargar();
-    if (idx[tipo] && idx[tipo][clave] !== undefined) {
-      delete idx[tipo][clave];
-    }
-
-    var sh = this._obtenerHoja();
+    this.invalidarMem();
+    var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(this.NOMBRE_HOJA);
+    if (!sh) return;
     var last = sh.getLastRow();
     if (last < 2) return;
-    
-    var data = sh.getRange(2, 1, last - 1, 2).getValues(); // Tipo, Clave
-    for (var i = 0; i < data.length; i++) {
+
+    var data = sh.getRange(2, 1, last - 1, 2).getValues();
+    for (var i = data.length - 1; i >= 0; i--) {
       if (data[i][0] === tipo && String(data[i][1]) === clave) {
         sh.deleteRow(i + 2);
-        break;
       }
     }
   },

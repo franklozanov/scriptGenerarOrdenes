@@ -159,7 +159,7 @@ function procesarSubidaDocumentoCentral(base64Data, mimeType, fileName, referenc
     
     // Mapeo de columnas por nombre de encabezado (base-1 para getRange)
     getColumnIndexByNameCaseInsensitive(headers, 'EstadoDocumentos', true);
-    getColumnIndexByName(headers, 'NoOrden', true);
+    var colNoOrdenIdx = getColumnIndexByName(headers, 'NoOrden', true) - 1;
     
     // Determinar la columna objetivo según docType (para búsqueda en array data)
     var targetColName = "";
@@ -196,6 +196,9 @@ function procesarSubidaDocumentoCentral(base64Data, mimeType, fileName, referenc
       var cellValueStr = cellValue != null ? String(cellValue).trim().toLowerCase() : "";
       
       if (cellValueStr === referenceNoStr) {
+        if (ordenTieneArchivoPendiente_(ss, data[i][colNoOrdenIdx])) {
+          return { status: 'error', message: 'Una orden vinculada a este documento tiene un archivado pendiente de completar.' };
+        }
         targetRowIndices.push(i + 1); // +1 porque el array es base 0, y las filas de la hoja son base 1
       }
     }
@@ -318,107 +321,97 @@ function procesarSubidaDocumentoCentral(base64Data, mimeType, fileName, referenc
 }
 
 /**
- * Elimina un documento (Orden o Análisis) del sistema.
- * 
- * @param {string} referenceNo - Número de referencia
- * @param {string} docType - Tipo de documento
- * @param {string} actingUserId - UserID
- * @returns {Object} Resultado
+ * Busca PDFs usando la misma clave que el índice, incluidos los nombres históricos.
+ */
+function buscarPdfsAdjuntos_(folder, referencia) {
+  var clave = normalizarClaveDoc_(referencia);
+  var archivos = [];
+  if (!clave) return archivos;
+
+  var iterador = folder.getFiles();
+  while (iterador.hasNext()) {
+    var archivo = iterador.next();
+    if (archivo.getMimeType() === MimeType.PDF && normalizarClaveDoc_(archivo.getName()) === clave) {
+      archivos.push(archivo);
+    }
+  }
+  return archivos;
+}
+
+/**
+ * Envía el adjunto a la papelera y recalcula las filas que usan su referencia.
  */
 function eliminarDocumentoCentral(referenceNo, docType, actingUserId) {
   var lock = LockService.getScriptLock();
   try {
     if (!lock.tryLock(30000)) {
-      return { status: 'error', message: 'Hay otra actualización de documentos en curso. Intente de nuevo.', diagnostic: 'DOCUMENT_LOCK_TIMEOUT' };
+      return { status: 'error', message: 'Hay otra actualización de documentos en curso. Intente de nuevo.' };
     }
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var sheetOrdenes = ss.getSheetByName('Ordenes');
-    if (!sheetOrdenes) throw new Error("La hoja 'Ordenes' no existe.");
 
-    var data = sheetOrdenes.getDataRange().getValues();
+    var tipo;
+    var columna;
+    var folderKey;
+    if (docType === 'Orden de Acondicionamiento') {
+      tipo = 'OA';
+      columna = 'NoOrden';
+      folderKey = 'DOC_ORDENES';
+    } else if (docType === 'Certificado de Analisis') {
+      tipo = 'COA';
+      columna = 'NoAnalisis';
+      folderKey = 'DOC_ANALISIS';
+    } else {
+      return { status: 'error', message: 'Tipo de documento no reconocido.' };
+    }
+
+    var clave = normalizarClaveDoc_(referenceNo);
+    if (!clave) return { status: 'error', message: 'La referencia del documento está vacía.' };
+
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = ss.getSheetByName('Ordenes');
+    var data = sheet.getDataRange().getValues();
     var headers = data[0];
-    
-    var targetColName = "";
-    var folderKey = "";
-    if (docType === "Orden de Acondicionamiento") {
-      targetColName = "NoOrden";
-      folderKey = "DOC_ORDENES";
-    } else if (docType === "Certificado de Analisis") {
-      targetColName = "NoAnalisis";
-      folderKey = "DOC_ANALISIS";
-    }
-    
-    if (folderKey === "") {
-      return { status: 'error', message: "Tipo de documento no reconocido." };
-    }
-    
-    var targetColIdx = getColumnIndexByName(headers, targetColName, true) - 1;
-    var targetRowIndices = [];
-    var referenceNoStr = String(referenceNo).trim().toLowerCase();
-    
+    getColumnIndexByNameCaseInsensitive(headers, 'EstadoDocumentos', true);
+    var colIdx = getColumnIndexByNameCaseInsensitive(headers, columna, true) - 1;
+    var colNoOrdenIdx = getColumnIndexByNameCaseInsensitive(headers, 'NoOrden', true) - 1;
+    var filas = [];
     for (var i = 1; i < data.length; i++) {
-      var cellValue = data[i][targetColIdx];
-      var cellValueStr = cellValue != null ? String(cellValue).trim().toLowerCase() : "";
-      if (cellValueStr === referenceNoStr) {
-        targetRowIndices.push(i + 1);
+      if (normalizarClaveDoc_(data[i][colIdx]) === clave) {
+        if (ordenTieneArchivoPendiente_(ss, data[i][colNoOrdenIdx])) {
+          return { status: 'error', message: 'Una orden vinculada a este documento tiene un archivado pendiente de completar.' };
+        }
+        filas.push(i + 1);
       }
     }
 
-    if (targetRowIndices.length === 0) {
+    if (!filas.length) {
       return { status: 'error', message: 'La referencia "' + referenceNo + '" no existe en la hoja.' };
     }
 
-    var tplSheet = ss.getSheetByName('templates');
-    var tplData = tplSheet.getDataRange().getValues();
-    var tplHeaders = tplData[0];
-    var folderId = "";
-    var colClaveIdx = getColumnIndexByNameCaseInsensitive(tplHeaders, 'Clave', false) || 1;
-    var colValorIdx = getColumnIndexByNameCaseInsensitive(tplHeaders, 'Valor', false) || 2;
-    colClaveIdx--; colValorIdx--;
-
-    for (var i = 1; i < tplData.length; i++) {
-      var key = tplData[i][colClaveIdx] ? tplData[i][colClaveIdx].toString().trim() : "";
-      if (key === folderKey) {
-        folderId = tplData[i][colValorIdx] ? tplData[i][colValorIdx].toString().trim() : "";
-        break;
-      }
+    var folderId = getPrintConfig_()[folderKey];
+    if (!folderId) {
+      return { status: 'error', message: 'La carpeta del adjunto no está configurada en templates.' };
     }
 
-    var folder = DriveApp.getFolderById(folderId);
-    var targetFileName = referenceNo + ".pdf";
-    var existingFiles = folder.getFilesByName(targetFileName);
-    var eliminado = false;
-    
-    while (existingFiles.hasNext()) {
-      var file = existingFiles.next();
-      file.setTrashed(true);
-      eliminado = true;
-    }
+    var archivos = buscarPdfsAdjuntos_(DriveApp.getFolderById(folderId), clave);
+    archivos.forEach(function(archivo) { archivo.setTrashed(true); });
 
-    if (eliminado) {
-      var tipoIdx = (folderKey === 'DOC_ORDENES') ? 'OA' : 'COA';
-      try {
-        if (typeof IndiceDocs !== 'undefined' && typeof IndiceDocs.eliminar === 'function') {
-          IndiceDocs.eliminar(tipoIdx, targetFileName);
-        }
-      } catch (idxErr) {
-        Logger.log('IndiceDocs.eliminar falló: ' + idxErr.message);
-      }
+    IndiceDocs.eliminar(tipo, clave);
+    filas.forEach(function(rowIndex) {
+      actualizarEstadoDocumentosEnHoja(sheet, rowIndex, headers);
+    });
+    SpreadsheetApp.flush();
 
-      for (var j = 0; j < targetRowIndices.length; j++) {
-        actualizarEstadoDocumentosEnHoja(sheetOrdenes, targetRowIndices[j], headers);
-      }
+    var userIdentity = getUserIdentityStringByUserId_(actingUserId);
+    logChange('ELIMINA_DOCUMENTO', docType + ' ' + referenceNo + ': ' + archivos.length +
+      ' PDF(s) enviados a la papelera y ' + filas.length + ' estado(s) recalculados.', userIdentity);
 
-      var userIdentity = getUserIdentityStringByUserId_(actingUserId);
-      logChange('ELIMINA_DOCUMENTO', "Se eliminó el documento tipo '" + docType + "' para la referencia " + referenceNo + " desde el modal centralizado", userIdentity);
-      
-      SpreadsheetApp.flush();
-      return { status: 'success', message: 'Documento eliminado exitosamente.' };
-    } else {
-      return { status: 'error', message: 'El documento no se encontró en Drive.' };
-    }
+    return {
+      status: 'success',
+      message: archivos.length ? 'Adjunto eliminado y estado actualizado.' : 'El adjunto ya no estaba en Drive. Estado actualizado.'
+    };
   } catch (e) {
-    return { status: 'error', message: e.message };
+    Logger.log('Error al eliminar el adjunto ' + docType + ' ' + referenceNo + ': ' + e.message);
+    return { status: 'error', message: 'No se completó la eliminación o la actualización del estado. Puede reintentar con la misma referencia.' };
   } finally {
     if (lock.hasLock()) lock.releaseLock();
   }

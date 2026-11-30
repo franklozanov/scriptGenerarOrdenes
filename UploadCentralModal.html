@@ -483,12 +483,11 @@
           var hasCargadasOA = data.cargadasOA && data.cargadasOA.length > 0;
           var hasCargadasCOA = data.cargadasCOA && data.cargadasCOA.length > 0;
           
-          if (!hasOA && !hasCOA && !hasCargadasOA && !hasCargadasCOA) {
-            noOrdersMessage.style.display = 'block';
-          } else {
-            mainContent.style.display = 'block';
-            addRow(); // Agregar primera fila por defecto
-          }
+          var hayReferencias = hasOA || hasCOA || hasCargadasOA || hasCargadasCOA;
+          noOrdersMessage.style.display = hayReferencias ? 'none' : 'block';
+          mainContent.style.display = hayReferencias ? 'block' : 'none';
+          btnAdd.disabled = !hayReferencias;
+          if (hayReferencias) addRow();
         })
         .withFailureHandler(function(error) {
           hideLoading();
@@ -597,7 +596,7 @@
           <select class="action-select action-select-input" onchange="handleActionChange(this, '${rowId}')">
             <option value="cargar">Cargar</option>
             <option value="reemplazar">Reemplazar</option>
-            <option value="eliminar">Eliminar</option>
+            <option value="eliminar">Eliminar adjunto</option>
           </select>
           <select class="order-select reference-select" onchange="validateForm()">
             <option value="">Seleccione referencia...</option>
@@ -643,7 +642,7 @@
           emptyMessage = 'No hay órdenes con COA pendiente';
         }
       } else {
-        // Para reemplazar o eliminar, mostrar las que YA tienen el documento
+        // Para reemplazar, mostrar las referencias con documento cargado.
         if (docType === 'Orden de Acondicionamiento') {
           list = globalPendingOrders.cargadasOA || [];
           emptyMessage = 'No hay órdenes con OA cargado';
@@ -653,6 +652,14 @@
         }
       }
       
+      if (action === 'eliminar') {
+        // Un estado desactualizado puede marcar como faltante un PDF que sí existe.
+        var pendientes = docType === 'Orden de Acondicionamiento'
+          ? globalPendingOrders.ordenesPendientesOA : globalPendingOrders.ordenesPendientesCOA;
+        list = Array.from(new Set(list.concat(pendientes || [])));
+        emptyMessage = 'No hay referencias disponibles';
+      }
+
       if (list.length === 0) {
         select.innerHTML = '<option value="">' + emptyMessage + '</option>';
         return;
@@ -991,7 +998,8 @@
         var result;
         if (action === 'eliminar') {
           // Confirmar eliminación
-          if (!confirm('¿Está seguro que desea eliminar el ' + docType + ' de la referencia ' + referenceNo + '? Esta acción moverá el archivo a la papelera.')) {
+          if (!confirm('¿Enviar a la papelera el PDF de ' + docType + ' para ' + referenceNo +
+              '? Se actualizará el estado de todas las órdenes que usen esa referencia.')) {
             statusIndicator.textContent = '❌ Cancelado';
             statusIndicator.className = 'status-indicator error';
             callback(false);
@@ -1025,7 +1033,8 @@
 
         if (result.status === 'success' || result.status === 'skipped') {
           if (action === 'eliminar') {
-             statusIndicator.textContent = '✅ Eliminado';
+             statusIndicator.textContent = 'Estado actualizado';
+             statusIndicator.title = result.message;
           } else if (result.status === 'skipped') {
              statusIndicator.textContent = '✅ Ya existe';
              statusIndicator.title = 'Archivo ya existe, estado actualizado sin reemplazar';
@@ -1181,11 +1190,11 @@
       rowCounter = 0;
       fileCache = {}; // Limpiar cache de archivos
       summary.classList.remove('active');
-      addRow();
-      
-      btnAdd.disabled = false;
       btnUpload.disabled = true;
       btnCancel.disabled = false;
+
+      showLoading('Actualizando referencias...');
+      loadOrdersData();
     }
 
     function cancel() {

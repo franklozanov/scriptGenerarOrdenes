@@ -482,6 +482,10 @@ function preparePrintPayload(orderNo, templateConfig) {
  * @throws {Error} Si hay problemas al guardar el PDF
  */
 function saveFinalUnifiedPDF(base64Data, orderNo) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    throw new Error('Hay otra actualización de órdenes en curso. Intente de nuevo.');
+  }
   try {
     var startedAt = new Date().getTime();
     var printConfig = getPrintConfig_();
@@ -500,6 +504,9 @@ function saveFinalUnifiedPDF(base64Data, orderNo) {
     
     // --- OBTENER CONSECUTIVO DESDE LA HOJA ORDENES ---
     var ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (ordenTieneArchivoPendiente_(ss, orderNo)) {
+      throw new Error('La orden tiene un archivado pendiente de completar.');
+    }
     var sheet = ss.getSheetByName('Ordenes');
     if (!sheet) {
       throw new Error("Sheet 'Ordenes' not found.");
@@ -572,6 +579,8 @@ function saveFinalUnifiedPDF(base64Data, orderNo) {
     var viewerUrl = 'https://drive.google.com/file/d/' + fileId + '/view';
     Logger.log("saveFinalUnifiedPDF total ms: " + (new Date().getTime() - startedAt));
     
+    SpreadsheetApp.flush();
+
     // Retornar URLs y consecutivo
     return {
       fileId: fileId,
@@ -584,6 +593,8 @@ function saveFinalUnifiedPDF(base64Data, orderNo) {
   } catch (e) {
     Logger.log("Error en saveFinalUnifiedPDF: " + e.message);
     throw new Error("Error al guardar PDF final: " + e.message);
+  } finally {
+    lock.releaseLock();
   }
 }
 

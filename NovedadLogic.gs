@@ -112,6 +112,10 @@ function getOrdenesParaNovedad() {
  * @returns {Object} Resultado de la operación con status y mensaje
  */
 function procesarRegistroNovedad(params, userId) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    return { status: 'error', message: 'Hay otra actualización de órdenes en curso. Intente de nuevo.' };
+  }
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     
@@ -124,6 +128,9 @@ function procesarRegistroNovedad(params, userId) {
 
     // Obtener parámetros
     var noOrden = params.noOrden || "";
+    if (ordenTieneArchivoPendiente_(ss, noOrden)) {
+      return { status: 'error', message: 'La orden tiene un archivo administrativo pendiente de completar.' };
+    }
     var codigo = params.codigo || "";
     var tipoRegistro = params.tipoRegistro || "Novedad"; // "Novedad" o "Avance"
     var fechaActual = new Date();
@@ -193,6 +200,7 @@ function procesarRegistroNovedad(params, userId) {
       
       var logDescripcion = 'Avance registrado: Orden ' + noOrden + ' -> ' + proceso;
       logChange('AVANCE_PROCESO', logDescripcion, getUserIdentityStringByUserId_(userId));
+      SpreadsheetApp.flush();
 
       return { 
         status: 'success', 
@@ -247,6 +255,7 @@ function procesarRegistroNovedad(params, userId) {
 
       var logDescripcionN = 'Novedad registrada: Orden ' + noOrden + ', Categoria: ' + categoria;
       logChange('REGISTRO_NOVEDAD', logDescripcionN, getUserIdentityStringByUserId_(userId));
+      SpreadsheetApp.flush();
 
       return { 
         status: 'success', 
@@ -258,6 +267,8 @@ function procesarRegistroNovedad(params, userId) {
     Logger.log("ERROR en procesarRegistroNovedad: " + e.message);
     Logger.log("Stack trace: " + e.stack);
     return { status: 'error', message: 'Error al procesar registro: ' + e.message };
+  } finally {
+    lock.releaseLock();
   }
 }
 

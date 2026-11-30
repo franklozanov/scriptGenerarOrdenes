@@ -25,6 +25,7 @@ function removeLegacyProtections() {
   for (var i = 0; i < allSheetProtections.length; i++) {
     var desc = allSheetProtections[i].getDescription() || "(sin descripción)";
     var sheetName = allSheetProtections[i].getRange().getSheet().getName();
+    if (sheetName === 'OrdenesArchivadas') continue; // La protección histórica se administra aparte.
     try {
       allSheetProtections[i].remove();
       Logger.log("✓ Eliminada protección de hoja: " + desc + " en hoja: " + sheetName);
@@ -39,6 +40,7 @@ function removeLegacyProtections() {
   for (var j = 0; j < allRangeProtections.length; j++) {
     var desc = allRangeProtections[j].getDescription() || "(sin descripción)";
     var sheetName = allRangeProtections[j].getRange().getSheet().getName();
+    if (sheetName === 'OrdenesArchivadas') continue;
     var rangeA1 = allRangeProtections[j].getRange().getA1Notation();
     try {
       allRangeProtections[j].remove();
@@ -212,7 +214,97 @@ function applyNewProtectionScheme() {
   try { aplicarAdvertenciasSistema_(); }
   catch (e) { Logger.log('⚠️ aplicarAdvertenciasSistema_: ' + e.message); }
 
+  // Esta hoja requiere protección estricta; debe restaurarse después de limpiar
+  // protecciones legacy y queda fuera de HOJAS_SOLO_SISTEMA (warning-only).
+  try { asegurarHojaOrdenesArchivadas_(SpreadsheetApp.getActiveSpreadsheet(), 'explicit'); }
+  catch (e) { Logger.log('❌ No se pudo asegurar OrdenesArchivadas: ' + e.message); throw e; }
+
   Logger.log("✓ Esquema aplicado (visibilidad + validación + advertencias; integridad por trigger-enforcement)");
+}
+
+/**
+ * Crea o asegura el archivo histórico de órdenes, oculto y con protección
+ * estricta administrada por el propietario/bootstrap autorizado.
+ * @param {Spreadsheet} ss Libro donde se ubica la hoja.
+ * @returns {Sheet} Hoja inicializada y protegida.
+ */
+function asegurarHojaOrdenesArchivadas_(ss, bootstrapMode) {
+  ss = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var nombre = 'OrdenesArchivadas';
+  var encabezados = ['IdArchivo', 'Fecha', 'Usuario', 'NoOrden', 'Estado', 'Orden', 'Novedades', 'Tiempos', 'Archivos'];
+  var sheet = ss.getSheetByName(nombre);
+  var owner = ss.getOwner();
+  var ownerEmail = owner ? owner.getEmail() : '';
+  function puedeInicializar() {
+    if (bootstrapMode === 'explicit') return true;
+    if (bootstrapMode !== 'owner' || !ownerEmail) return false;
+    var activeEmail = Session.getActiveUser().getEmail();
+    return !!activeEmail && activeEmail.toLowerCase() === ownerEmail.toLowerCase();
+  }
+
+  if (!sheet) {
+    if (!puedeInicializar()) throw new Error(nombre + ' no existe; solicite al propietario o responsable que inicialice el sistema.');
+    sheet = ss.insertSheet(nombre);
+    sheet.hideSheet();
+  }
+
+  var managed = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET).filter(function(p) {
+    return p.getDescription() === 'Proteccion_Estricta_' + nombre;
+  })[0];
+  if (!managed) {
+    if (!puedeInicializar()) throw new Error(nombre + ' carece de protección estricta; solicite al propietario o responsable que inicialice el sistema.');
+    managed = sheet.protect().setDescription('Proteccion_Estricta_' + nombre).setWarningOnly(false);
+    // En unidades compartidas puede no existir propietario identificable. El
+    // usuario que ejecuta la inicialización explícita establece el bootstrap.
+    var bootstrapEmail = ownerEmail || Session.getEffectiveUser().getEmail() || '';
+    if (bootstrapEmail) managed.addEditor(bootstrapEmail);
+    var otrosEditores = managed.getEditors().filter(function(editor) {
+      return editor.getEmail().toLowerCase() !== bootstrapEmail.toLowerCase();
+    });
+    if (otrosEditores.length) managed.removeEditors(otrosEditores);
+    if (managed.canDomainEdit()) managed.setDomainEdit(false);
+  } else {
+    if (!managed.canEdit()) throw new Error('El usuario actual no puede administrar la protección estricta de ' + nombre + '.');
+    managed.setWarningOnly(false);
+    if (managed.canDomainEdit()) managed.setDomainEdit(false);
+    // En archivos con propietario identificable, reconcilia la protección al
+    // propietario sin recrearla ni abrir temporalmente la hoja. En unidades
+    // compartidas se conserva intacta la lista existente.
+    if (ownerEmail) {
+      var editors = managed.getEditors();
+      var nonOwnerEditors = editors.filter(function(u) { return u.getEmail().toLowerCase() !== ownerEmail.toLowerCase(); });
+      if (nonOwnerEditors.length) {
+        managed.removeEditors(nonOwnerEditors);
+      }
+      var hasOwner = managed.getEditors().some(function(u) { return u.getEmail().toLowerCase() === ownerEmail.toLowerCase(); });
+      if (!hasOwner) managed.addEditor(ownerEmail);
+    }
+  }
+
+  managed.setUnprotectedRanges([]);
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastRow === 0 || lastCol === 0) {
+    sheet.getRange(1, 1, 1, encabezados.length).setValues([encabezados]);
+  } else {
+    var actuales = sheet.getRange(1, 1, 1, Math.max(lastCol, encabezados.length)).getValues()[0];
+    for (var i = 0; i < encabezados.length; i++) {
+      if (actuales[i] !== encabezados[i]) throw new Error('Encabezados inesperados en ' + nombre + '; no se modificó para preservar datos existentes.');
+    }
+  }
+  sheet.setFrozenRows(1);
+  if (!sheet.isSheetHidden()) sheet.hideSheet();
+  Logger.log('Hoja ' + nombre + ' asegurada con protección estricta existente.');
+  return sheet;
+}
+
+/** Indica si el usuario que ejecuta la operación puede editar la protección real. */
+function puedeEditarHojaOrdenesArchivadas_(sheet) {
+  if (!sheet) return false;
+  var protection = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET).filter(function(p) {
+    return p.getDescription() === 'Proteccion_Estricta_OrdenesArchivadas' && !p.isWarningOnly();
+  })[0];
+  return !!(protection && protection.canEdit());
 }
 
 /**

@@ -15,6 +15,8 @@ function onOpen() {
   // 1. Menú de Administrador (Opciones de seguridad y proxy)
   var adminMenu = SpreadsheetApp.getUi().createMenu('🔒 Opciones Admin')
     .addItem('🚀 Inicializar Sistema Completo', 'promptInitializeApp')
+    .addItem('Archivar y eliminar orden seleccionada', 'promptArchivarOrdenSeleccionada')
+    .addItem('Completar archivos interrumpidos', 'promptCompletarArchivosInterrumpidos')
     .addSeparator()
     .addItem('🔓 Activar bypass de integridad (' + BYPASS_DURACION_MIN + ' min)', 'activarBypassAdmin')
     .addItem('🔒 Desactivar bypass', 'desactivarBypassAdmin')
@@ -51,6 +53,117 @@ function onOpen() {
   } catch (e) {
     Logger.log("Error en warmup de caché: " + e.message);
   }
+}
+
+/**
+ * Archiva y elimina la única fila seleccionada en Ordenes. El acceso se valida
+ * con el correo confiable de la sesión, el rol ADMIN registrado y la clave admin.
+ */
+function promptArchivarOrdenSeleccionada() {
+  var ui = SpreadsheetApp.getUi();
+  var email = '';
+  try { email = Session.getActiveUser().getEmail(); } catch (e) {}
+  if (!email) {
+    ui.alert('Acceso denegado', 'No se pudo identificar su cuenta de Google.', ui.ButtonSet.OK);
+    return;
+  }
+
+  var admins = getUserRecordsByEmail_(email);
+  var admin = null;
+  for (var i = 0; i < admins.length; i++) {
+    if (admins[i].rol === 'ADMIN') { admin = admins[i]; break; }
+  }
+  if (!admin) {
+    logChange('VIOLACION_PERMISO', 'Intento de archivar una orden sin rol ADMIN.', email);
+    ui.alert('Acceso denegado', 'Esta acción requiere el rol ADMIN.', ui.ButtonSet.OK);
+    return;
+  }
+
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Ordenes');
+  var selection = sheet ? sheet.getActiveRange() : null;
+  if (!sheet || SpreadsheetApp.getActiveSpreadsheet().getActiveSheet().getName() !== 'Ordenes' ||
+      !selection || selection.getNumRows() !== 1 || selection.getRow() < 2) {
+    ui.alert('Seleccione una orden', 'Seleccione una sola fila de datos en la hoja Ordenes.', ui.ButtonSet.OK);
+    return;
+  }
+
+  var rowIndex = selection.getRow();
+  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  var noOrdenCol = getColumnIndexByNameCaseInsensitive(headers, 'NoOrden', false);
+  if (!noOrdenCol) {
+    ui.alert('Error', 'No se encontró la columna NoOrden en Ordenes.', ui.ButtonSet.OK);
+    return;
+  }
+  var expectedRow = sheet.getRange(rowIndex, 1, 1, headers.length).getValues()[0];
+  var noOrden = expectedRow[noOrdenCol - 1];
+  if (noOrden === '' || noOrden === null || noOrden === undefined) {
+    ui.alert('Error', 'La fila seleccionada no tiene NoOrden.', ui.ButtonSet.OK);
+    return;
+  }
+
+  withAdminAuth('Archivar y eliminar orden (Admin)', function(authUi) {
+    var answer = authUi.alert(
+      'Confirmar archivo y eliminación',
+      '¿Desea archivar y eliminar la orden ' + noOrden + '? Esta acción no se puede deshacer desde Ordenes.',
+      authUi.ButtonSet.YES_NO
+    );
+    if (answer !== authUi.Button.YES) return;
+
+    var actor = admin.userId;
+    var actorLog = admin.userId + ' - ' + (admin.nombreCorto || admin.userId) + ' (' + email + ')';
+    try {
+      var archiveSheet = asegurarHojaOrdenesArchivadas_(SpreadsheetApp.getActiveSpreadsheet(), 'owner');
+      if (!puedeEditarHojaOrdenesArchivadas_(archiveSheet)) {
+        authUi.alert('Acceso denegado', 'La función se ejecuta bajo su cuenta actual. El rol ADMIN no concede permisos de Drive; solicite al propietario acceso a la protección histórica.', authUi.ButtonSet.OK);
+        return;
+      }
+      var result = archivarYEliminarOrden_(sheet, rowIndex, expectedRow, actor);
+      Logger.log('Archivar orden por ' + actorLog + ': ' + JSON.stringify(result));
+      authUi.alert(result && result.status === 'success' ? 'Orden archivada' : 'No se pudo archivar',
+        result && result.message ? result.message : 'El proceso no devolvió un resultado válido.', authUi.ButtonSet.OK);
+    } catch (e) {
+      Logger.log('ERROR archivar orden ' + noOrden + ' por ' + actorLog + ': ' + e.message + '\n' + e.stack);
+      authUi.alert('Error', 'No se pudo archivar la orden. Revise el registro de ejecución.', authUi.ButtonSet.OK);
+    }
+  });
+}
+
+/** Reanuda pendientes sin tocar filas que todavía existan en Ordenes. */
+function promptCompletarArchivosInterrumpidos() {
+  var ui = SpreadsheetApp.getUi();
+  var email = '';
+  try { email = Session.getActiveUser().getEmail(); } catch (e) {}
+  if (!email) {
+    ui.alert('Acceso denegado', 'No se pudo identificar su cuenta de Google.', ui.ButtonSet.OK);
+    return;
+  }
+  var records = getUserRecordsByEmail_(email);
+  var admin = null;
+  for (var i = 0; i < records.length; i++) {
+    if (records[i].rol === 'ADMIN') { admin = records[i]; break; }
+  }
+  if (!admin) {
+    logChange('VIOLACION_PERMISO', 'Intento de completar archivos interrumpidos sin rol ADMIN.', email);
+    ui.alert('Acceso denegado', 'Esta acción requiere el rol ADMIN.', ui.ButtonSet.OK);
+    return;
+  }
+
+  withAdminAuth('Completar archivos interrumpidos (Admin)', function(authUi) {
+    try {
+      var archiveSheet = asegurarHojaOrdenesArchivadas_(SpreadsheetApp.getActiveSpreadsheet(), 'owner');
+      if (!puedeEditarHojaOrdenesArchivadas_(archiveSheet)) {
+        authUi.alert('Acceso denegado', 'La función se ejecuta bajo su cuenta actual. El rol ADMIN no concede permisos de Drive; solicite al propietario acceso a la protección histórica.', authUi.ButtonSet.OK);
+        return;
+      }
+      var result = recuperarArchivosDeOrdenes_(admin.userId);
+      Logger.log('Completar archivos interrumpidos por ' + admin.userId + ' (' + email + '): ' + JSON.stringify(result));
+      authUi.alert(result && result.status === 'success' ? 'Proceso completado' : 'No se pudo completar',
+        result && result.message ? result.message : 'El proceso no devolvió un resultado válido.', authUi.ButtonSet.OK);
+    } catch (e) {
+      Logger.log('ERROR completando archivos interrumpidos por ' + admin.userId + ': ' + e.message + '\n' + e.stack);
+      authUi.alert('Error', 'No se pudieron completar los archivos interrumpidos: ' + e.message, authUi.ButtonSet.OK);
+    }
+  });
 }
 
 /**

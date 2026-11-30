@@ -20,72 +20,84 @@ function updateTraceability(orderNo, userId, pagesPrinted, printType) {
  * @returns {string} Mensaje de confirmación
  */
 function internalUpdateTraceability(orderNo, userId, pagesPrinted, printType) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sheet = ss.getSheetByName('Ordenes');
-  if (!sheet) throw new Error("Sheet 'Ordenes' not found.");
-
-  var userRecord = getUserRecordByUserId_(userId);
-  if (!userRecord) throw new Error("UserID no existe en la hoja Usuarios: " + userId);
-  var nombreCorto = userRecord.nombreCorto || userRecord.userId;
-
-  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-
-  var cols = {
-    NoOrden: getColumnIndexByNameCaseInsensitive(headers, "NoOrden", true),
-    STATUS: getColumnIndexByNameCaseInsensitive(headers, "STATUS", true),
-    NoPags: getColumnIndexByNameCaseInsensitive(headers, "NoPags", true),
-    Reimpresion: getColumnIndexByNameCaseInsensitive(headers, "Reimpresion", true),
-    TotalPags: getColumnIndexByNameCaseInsensitive(headers, "TotalPags", true),
-    ConsecutivoImp: getColumnIndexByNameCaseInsensitive(headers, "ConsecutivoImp", true),
-    ImpresoPor: getColumnIndexByNameCaseInsensitive(headers, "ImpresoPor", true),
-    ReimpresoPor: getColumnIndexByNameCaseInsensitive(headers, "Reimpreso", false) || getColumnIndexByNameCaseInsensitive(headers, "ReimpresoPor", true)
-  };
-
-  var colNoOrdenData = sheet.getRange(1, cols.NoOrden, sheet.getLastRow(), 1).getValues();
-  var rowIndex = -1;
-  for (var i = 1; i < colNoOrdenData.length; i++) { if (colNoOrdenData[i][0] == orderNo) { rowIndex = i + 1; break; } }
-
-  if (rowIndex === -1) throw new Error("Row lost during update.");
-
-  var consecutivo = Number(sheet.getRange(rowIndex, cols.ConsecutivoImp).getValue()) || 0;
-  
-  var timestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy HH:mm");
-  
-  var newEntry = consecutivo + "-" + nombreCorto + " " + timestamp + " (" + pagesPrinted + ")";
-
-  function sumCsv(csvString) {
-    if (!csvString) return 0;
-    var parts = csvString.toString().split(",");
-    var sum = 0;
-    for (var p = 0; p < parts.length; p++) {
-      sum += Number(parts[p].trim()) || 0;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    throw new Error('Hay otra actualización de órdenes en curso. Intente de nuevo.');
+  }
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (ordenTieneArchivoPendiente_(ss, orderNo)) {
+      throw new Error('La orden tiene un archivado pendiente de completar.');
     }
-    return sum;
+    var sheet = ss.getSheetByName('Ordenes');
+    if (!sheet) throw new Error("Sheet 'Ordenes' not found.");
+
+    var userRecord = getUserRecordByUserId_(userId);
+    if (!userRecord) throw new Error("UserID no existe en la hoja Usuarios: " + userId);
+    var nombreCorto = userRecord.nombreCorto || userRecord.userId;
+
+    var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+
+    var cols = {
+      NoOrden: getColumnIndexByNameCaseInsensitive(headers, "NoOrden", true),
+      STATUS: getColumnIndexByNameCaseInsensitive(headers, "STATUS", true),
+      NoPags: getColumnIndexByNameCaseInsensitive(headers, "NoPags", true),
+      Reimpresion: getColumnIndexByNameCaseInsensitive(headers, "Reimpresion", true),
+      TotalPags: getColumnIndexByNameCaseInsensitive(headers, "TotalPags", true),
+      ConsecutivoImp: getColumnIndexByNameCaseInsensitive(headers, "ConsecutivoImp", true),
+      ImpresoPor: getColumnIndexByNameCaseInsensitive(headers, "ImpresoPor", true),
+      ReimpresoPor: getColumnIndexByNameCaseInsensitive(headers, "Reimpreso", false) || getColumnIndexByNameCaseInsensitive(headers, "ReimpresoPor", true)
+    };
+
+    var colNoOrdenData = sheet.getRange(1, cols.NoOrden, sheet.getLastRow(), 1).getValues();
+    var rowIndex = -1;
+    for (var i = 1; i < colNoOrdenData.length; i++) { if (colNoOrdenData[i][0] == orderNo) { rowIndex = i + 1; break; } }
+
+    if (rowIndex === -1) throw new Error("Row lost during update.");
+
+    var consecutivo = Number(sheet.getRange(rowIndex, cols.ConsecutivoImp).getValue()) || 0;
+
+    var timestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy HH:mm");
+
+    var newEntry = consecutivo + "-" + nombreCorto + " " + timestamp + " (" + pagesPrinted + ")";
+
+    function sumCsv(csvString) {
+      if (!csvString) return 0;
+      var parts = csvString.toString().split(",");
+      var sum = 0;
+      for (var p = 0; p < parts.length; p++) {
+        sum += Number(parts[p].trim()) || 0;
+      }
+      return sum;
+    }
+
+    if (printType === "Reimpresion") {
+      sheet.getRange(rowIndex, cols.STATUS).setValue(VALORES_STATUS.REIMPRESO);
+
+      var currentReimpresion = Number(sheet.getRange(rowIndex, cols.Reimpresion).getValue()) || 0;
+      sheet.getRange(rowIndex, cols.Reimpresion).setValue(currentReimpresion + pagesPrinted);
+
+      var currentReimpresoPor = sheet.getRange(rowIndex, cols.ReimpresoPor).getValue() || "";
+      sheet.getRange(rowIndex, cols.ReimpresoPor).setValue(currentReimpresoPor ? currentReimpresoPor + ", " + newEntry : newEntry);
+    } else {
+      sheet.getRange(rowIndex, cols.STATUS).setValue(VALORES_STATUS.IMPRESO);
+
+      var currentNoPags = Number(sheet.getRange(rowIndex, cols.NoPags).getValue()) || 0;
+      sheet.getRange(rowIndex, cols.NoPags).setValue(currentNoPags + pagesPrinted);
+
+      var currentImpresoPor = sheet.getRange(rowIndex, cols.ImpresoPor).getValue() || "";
+      sheet.getRange(rowIndex, cols.ImpresoPor).setValue(currentImpresoPor ? currentImpresoPor + ", " + newEntry : newEntry);
+    }
+
+    var finalNoPags = Number(sheet.getRange(rowIndex, cols.NoPags).getValue()) || 0;
+    var finalReimpresion = Number(sheet.getRange(rowIndex, cols.Reimpresion).getValue()) || 0;
+    sheet.getRange(rowIndex, cols.TotalPags).setValue(finalNoPags + finalReimpresion);
+
+    SpreadsheetApp.flush();
+    return "Record updated successfully.";
+  } finally {
+    lock.releaseLock();
   }
-
-  if (printType === "Reimpresion") {
-    sheet.getRange(rowIndex, cols.STATUS).setValue(VALORES_STATUS.REIMPRESO);
-    
-    var currentReimpresion = Number(sheet.getRange(rowIndex, cols.Reimpresion).getValue()) || 0;
-    sheet.getRange(rowIndex, cols.Reimpresion).setValue(currentReimpresion + pagesPrinted);
-    
-    var currentReimpresoPor = sheet.getRange(rowIndex, cols.ReimpresoPor).getValue() || "";
-    sheet.getRange(rowIndex, cols.ReimpresoPor).setValue(currentReimpresoPor ? currentReimpresoPor + ", " + newEntry : newEntry); 
-  } else {
-    sheet.getRange(rowIndex, cols.STATUS).setValue(VALORES_STATUS.IMPRESO);
-    
-    var currentNoPags = Number(sheet.getRange(rowIndex, cols.NoPags).getValue()) || 0;
-    sheet.getRange(rowIndex, cols.NoPags).setValue(currentNoPags + pagesPrinted);
-    
-    var currentImpresoPor = sheet.getRange(rowIndex, cols.ImpresoPor).getValue() || "";
-    sheet.getRange(rowIndex, cols.ImpresoPor).setValue(currentImpresoPor ? currentImpresoPor + ", " + newEntry : newEntry); 
-  }
-
-  var finalNoPags = Number(sheet.getRange(rowIndex, cols.NoPags).getValue()) || 0;
-  var finalReimpresion = Number(sheet.getRange(rowIndex, cols.Reimpresion).getValue()) || 0;
-  sheet.getRange(rowIndex, cols.TotalPags).setValue(finalNoPags + finalReimpresion);
-
-  return "Record updated successfully.";
 }
 
 /**
@@ -653,6 +665,8 @@ function logChange(tipoCambio, descripcion, userIdentity) {
     'ASIGNACION_PENDIENTE_OA': 'Asignación a Pendiente (OA)',
     'EDICION_CELDA': 'Edición de Celda',
     'CARGA_DOCUMENTO': 'Carga de Documento',
+    'ELIMINA_DOCUMENTO': 'Eliminación de documento',
+    'ARCHIVO_ORDEN': 'Archivo de orden',
     'ERROR_SISTEMA': 'Error del Sistema',
     'REGISTRO_NOVEDAD': 'Registro de Novedad',
     'VIOLACION_PERMISO': 'Violación de Permisos',
