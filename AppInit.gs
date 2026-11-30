@@ -48,6 +48,7 @@ function initializeApp(ui) {
   if (response === ui.Button.YES) {
     createMissingSheets(ui);
     fixHeaders(ui);
+    invalidateInitializedModalUsersCache_();
     ui.alert('✅ Inicialización completada. Estructura corregida.\n\nIMPORTANTE: Si está actualizando desde una versión anterior, ejecute la función "migrarAdjuntoOrdenANuevasColumnas" desde el menú Script Editor.');
 
     // Registrar inicialización en Logs si existe
@@ -173,11 +174,25 @@ function initializeCompleteSystem(ui) {
  */
 function initializeWorkbookStructure_(ui) {
   var report = validateStructure();
+  var structureChanged = report.missingSheets.length > 0 || report.incorrectHeaders.length > 0;
   if (report.missingSheets.length > 0) {
     createMissingSheets(ui);
   }
   if (report.incorrectHeaders.length > 0) {
     fixHeaders(ui);
+  }
+  if (structureChanged) invalidateInitializedModalUsersCache_();
+}
+
+/** Invalidates only the lightweight Users directory after scripted structure edits. */
+function invalidateInitializedModalUsersCache_() {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (ss && typeof invalidateModalIdentityCache_ === 'function') {
+      invalidateModalIdentityCache_(ss.getId());
+    }
+  } catch (e) {
+    Logger.log('No se pudo limpiar índice de identidad tras inicialización: ' + e.message);
   }
 }
 

@@ -43,11 +43,15 @@ function onOpen() {
   
   // Cache warmup y aviso inicial
   try {
-    var email = Session.getActiveUser().getEmail();
-    if (email) {
-      CacheService.getUserCache().remove('selectedProfileIdx_' + email);
+    // La impresión aún persiste su selección por índice; se limpia solo esa clave heredada.
+    try {
+      var activeEmail = Session.getActiveUser().getEmail();
+      if (activeEmail) CacheService.getUserCache().remove('selectedProfileIdx_' + activeEmail);
+    } catch (legacyProfileError) {
+      Logger.log('No se pudo limpiar selección heredada de impresión: ' + legacyProfileError.message);
     }
-    getInitialData();
+    // Precarga solo el índice ligero de identidad; plantillas y Drive siguen bajo demanda.
+    warmModalIdentityIndex_();
     syncVerifCantDisponible();
     SpreadsheetApp.getActiveSpreadsheet().toast('✅ Sistema listo.', 'Sistema QMS', 5);
   } catch (e) {

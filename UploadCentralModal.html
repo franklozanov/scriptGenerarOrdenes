@@ -393,6 +393,7 @@
       <input id="uploadUserName" list="uploadUsersList" placeholder="Seleccione Nombre Completo..." oninput="validateForm()">
       <datalist id="uploadUsersList"></datalist>
     </div>
+    <div id="ordersLoadingStatus" role="status" style="display:block;margin:0 0 12px;color:#64748b;font-size:13px;">Validando usuario...</div>
 
     <div class="rows-container" id="rowsContainer">
       <!-- Las filas se generarán dinámicamente aquí -->
@@ -460,6 +461,12 @@
     var errorCount = document.getElementById('errorCount');
     var uploadUserName = document.getElementById('uploadUserName');
     var uploadUsersList = document.getElementById('uploadUsersList');
+    var ordersLoadingStatus = document.getElementById('ordersLoadingStatus');
+    var modalIdentityReady = false;
+    var modalOrdersReady = false;
+    var modalStartedAt = 0;
+    var modalOrdersRequestStartedAt = 0;
+    var modalInitialReadyLogged = false;
 
     function getSelectedUploadUser() {
       if (window.currentUserIdentity) return window.currentUserIdentityObj;
@@ -473,34 +480,56 @@
     }
 
     function loadOrdersData() {
+      modalOrdersRequestStartedAt = performance.now();
+      modalOrdersReady = false;
+      btnAdd.disabled = true;
+      validateForm();
       google.script.run
         .withSuccessHandler(function(data) {
+          if (!data || data.status === 'error') {
+            hideLoading();
+            ordersLoadingStatus.style.display = 'none';
+            showError(data && data.message ? data.message : 'No fue posible cargar las referencias.');
+            return;
+          }
           globalPendingOrders = data;
           hideLoading();
-          
+          ordersLoadingStatus.style.display = 'none';
           var hasOA = data.ordenesPendientesOA && data.ordenesPendientesOA.length > 0;
           var hasCOA = data.ordenesPendientesCOA && data.ordenesPendientesCOA.length > 0;
           var hasCargadasOA = data.cargadasOA && data.cargadasOA.length > 0;
           var hasCargadasCOA = data.cargadasCOA && data.cargadasCOA.length > 0;
-          
           var hayReferencias = hasOA || hasCOA || hasCargadasOA || hasCargadasCOA;
           noOrdersMessage.style.display = hayReferencias ? 'none' : 'block';
-          mainContent.style.display = hayReferencias ? 'block' : 'none';
+          mainContent.style.display = 'block';
           btnAdd.disabled = !hayReferencias;
+          modalOrdersReady = true;
           if (hayReferencias) addRow();
+          validateForm();
+          if (!modalInitialReadyLogged) {
+            modalInitialReadyLogged = true;
+            console.info('[UploadCentralModal timing] ready_ms=' + Math.round(performance.now() - modalStartedAt) +
+              ' orders_ms=' + Math.round(performance.now() - modalOrdersRequestStartedAt));
+          } else {
+            console.info('[UploadCentralModal timing] orders_refresh_ms=' +
+              Math.round(performance.now() - modalOrdersRequestStartedAt));
+          }
         })
         .withFailureHandler(function(error) {
           hideLoading();
-          showError('Error al cargar datos de órdenes: ' + error.message);
+          ordersLoadingStatus.style.display = 'none';
+          modalOrdersReady = false;
+          validateForm();
+          showError('Error al cargar datos de órdenes: ' + (error && error.message ? error.message : error));
         })
         .getOrdersData();
     }
 
-    // Cargar lista de órdenes pendientes al abrir el modal
+    // Resolver primero la identidad autorizada; las referencias se solicitan tras seleccionar perfil.
     window.onload = function() {
-      // Inicializar drag y resize (el drag handle azul está oculto en Theme.html)
+      document.getElementById('loading-overlay').classList.remove('hidden');
       initializeModalDragResize({
-        title: 'Gestión Masiva de Documentos',  // No se mostrará - drag handle oculto
+        title: 'Gestión Masiva de Documentos',
         enableDrag: true,
         enableResize: true,
         minWidth: 600,
@@ -508,81 +537,117 @@
         maxWidth: 1000,
         maxHeight: 900
       });
-      
+      modalStartedAt = performance.now();
       google.script.run
         .withSuccessHandler(function(data) {
-          globalWebAppUrl = data.webAppUrl;
-          globalUsers = data.users || [];
-          
-          if (globalUsers.length === 0) {
+          hideLoading();
+          data = data || {};
+          if (data.status === 'error') {
             hideLoading();
-            showError('No hay usuarios configurados en la hoja Usuarios.');
+            showError(data.message || 'No fue posible validar el usuario.');
+            return;
+          }
+          globalWebAppUrl = data.webAppUrl || '';
+          globalUsers = Array.isArray(data.profiles) ? data.profiles : [];
+          if (!globalUsers.length) {
+            hideLoading();
+            showError(data.message || 'Tu usuario no tiene perfiles autorizados para esta operación.');
+            return;
+          }
+          mainContent.style.display = 'block';
+          noOrdersMessage.style.display = 'none';
+          btnAdd.disabled = true;
+          modalIdentityReady = Boolean(globalWebAppUrl);
+          ordersLoadingStatus.style.display = 'none';
+          console.info('[UploadCentralModal timing] identity_ms=' + Math.round(performance.now() - modalStartedAt));
+          if (!globalWebAppUrl) {
+            hideLoading();
+            showError('La URL de Web App no está configurada. Solicita al administrador que revise la configuración antes de subir o eliminar documentos.');
             return;
           }
 
-          function onUserValidated(userObj) {
-            window.currentUserIdentity = userObj.userId + " - " + userObj.nombreCompleto;
-            window.currentUserIdentityObj = userObj;
-            
-            // Reemplazar input por badge
+          function activateProfile(profile) {
+            if (!profile || !profile.userId) return;
+            window.currentUserIdentity = profile.userId + ' - ' + profile.nombreCompleto;
+            window.currentUserIdentityObj = profile;
             var userContainer = uploadUserName.parentElement;
-            userContainer.innerHTML = '<div style="padding: 8px 12px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; color: #166534; font-weight: 500; font-size: 0.9em; display: flex; align-items: center; gap: 8px;">' +
-              '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0;"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>' +
-              '<span>Ingresaste como: <strong>' + userObj.nombreCompleto + '</strong></span>' +
-            '</div>';
-            
+            userContainer.textContent = '';
+            var badge = document.createElement('div');
+            badge.style.cssText = 'padding:8px 12px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:6px;color:#166534;font-weight:500;font-size:.9em;';
+            badge.textContent = 'Ingresaste como: ' + profile.nombreCompleto;
+            userContainer.appendChild(badge);
+            console.info('[UploadCentralModal timing] profile_ms=' + Math.round(performance.now() - modalStartedAt));
             validateForm();
+            ordersLoadingStatus.textContent = 'Cargando referencias...';
+            ordersLoadingStatus.style.display = 'block';
             loadOrdersData();
           }
 
-          var myEmail = data.activeEmail ? data.activeEmail.toLowerCase().trim() : "";
-          var matchedUsers = globalUsers.filter(function(u) { return u.email && u.email.toLowerCase().trim() === myEmail; });
-
-          if (matchedUsers.length === 1) {
-            onUserValidated(matchedUsers[0]);
-          } else if (matchedUsers.length > 1) {
-            if (data.savedProfileIdx !== undefined && data.savedProfileIdx !== null && matchedUsers[data.savedProfileIdx]) {
-              onUserValidated(matchedUsers[data.savedProfileIdx]);
-            } else {
-              var optionsHtml = matchedUsers.map(function(u, idx) { return '<option value="' + idx + '">' + u.nombreCompleto + ' (' + u.rol + ')</option>'; }).join('');
-              var overlay = document.getElementById('loading-overlay');
-              overlay.classList.remove('hidden');
-              overlay.innerHTML = 
-                '<div style="background:white; border-radius:12px; padding:28px 24px; max-width:360px; width:90%; box-shadow:0 4px 24px rgba(0,0,0,0.12); text-align:center; font-family:\'Inter\',sans-serif; color:#0f172a;">' +
-                  '<div style="width: 50px; height: 50px; margin: 0 auto 14px; border-radius: 50%; background: #eff6ff; border: 1px solid #bfdbfe; display: flex; align-items: center; justify-content: center; color: #1d4ed8;"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></div>' +
-                  '<h3 style="margin:0 0 8px 0; font-size:1rem;">Selecciona tu perfil</h3>' +
-                  '<p style="margin:0 0 16px 0; color:#64748b; font-size:0.85rem;">Tu correo tiene múltiples perfiles. ¿Con cuál deseas ingresar?</p>' +
-                  '<select id="profileSelect" style="width:100%; padding:9px 12px; border:1.5px solid #e2e8f0; border-radius:8px; font-size:0.9rem; margin-bottom:16px; background:white; color:#0f172a;">' + optionsHtml + '</select>' +
-                  '<button id="profileConfirmBtn" style="width:100%; padding:10px; background:#1976d2; color:white; border:none; border-radius:8px; font-size:0.9rem; font-weight:600; cursor:pointer;">Ingresar</button>' +
-                '</div>';
-              
-              document.getElementById('profileConfirmBtn').addEventListener('click', function() {
-                var idx = document.getElementById('profileSelect').value;
-                overlay.innerHTML = '<div class="spinner"></div><div class="loading-text" id="loading-text">Cargando datos...</div>';
-                google.script.run.withSuccessHandler(function() {
-                  onUserValidated(matchedUsers[idx]);
-                }).saveUserProfileSelection(idx);
-              });
-              return;
-            }
-          } else {
-             document.body.innerHTML = 
-               '<div style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; font-family: \'Inter\', sans-serif; background-color: #f8fafc; padding: 20px; text-align: center;">' +
-                 '<div style="width: 54px; height: 54px; margin: 0 auto 16px; border-radius: 50%; background: #fef2f2; border: 1px solid #fecaca; display: flex; align-items: center; justify-content: center; color: #dc2626;"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg></div>' +
-                 '<h2 style="color: #0f172a; margin: 0 0 12px 0;">Acceso Denegado</h2>' +
-                 '<p style="color: #475569; margin: 0 0 24px 0; max-width: 400px; line-height: 1.5;">El correo <strong>' + (myEmail || 'Desconocido') + '</strong> no tiene un usuario asignado en el sistema.</p>' +
-                 '<div style="background: #e2e8f0; padding: 16px; border-radius: 8px; color: #334155; font-size: 0.9em; border-left: 4px solid #94a3b8;">Por favor, solicita al administrador que cree tu usuario en la hoja de <strong>Usuarios</strong>.</div>' +
-               '</div>';
-             return;
+          var selectedProfile = globalUsers.filter(function(profile) {
+            return profile.userId === data.selectedUserId;
+          })[0];
+          if (globalUsers.length === 1 || selectedProfile) {
+            activateProfile(selectedProfile || globalUsers[0]);
+            return;
           }
+
+          var userContainer = uploadUserName.parentElement;
+          ordersLoadingStatus.style.display = 'none';
+          userContainer.textContent = 'Tu correo tiene varios perfiles. Selecciona con cuál ingresar.';
+          var selector = document.createElement('select');
+          selector.id = 'profileSelect';
+          selector.style.cssText = 'width:100%;padding:9px 12px;border:1.5px solid #e2e8f0;border-radius:8px;font-size:.9rem;margin:8px 0;background:white;color:#0f172a;';
+          selector.setAttribute('aria-label', 'Perfil autorizado');
+          var placeholder = document.createElement('option');
+          placeholder.value = '';
+          placeholder.textContent = 'Seleccione un perfil...';
+          selector.appendChild(placeholder);
+          globalUsers.forEach(function(profile) {
+            var option = document.createElement('option');
+            option.value = profile.userId;
+            option.textContent = profile.nombreCompleto + (profile.rol ? ' (' + profile.rol + ')' : '');
+            selector.appendChild(option);
+          });
+          userContainer.appendChild(selector);
+          var confirmButton = document.createElement('button');
+          confirmButton.type = 'button';
+          confirmButton.className = 'btn-upload';
+          confirmButton.textContent = 'Ingresar';
+          confirmButton.disabled = true;
+          userContainer.appendChild(confirmButton);
+          selector.addEventListener('change', function() { confirmButton.disabled = !selector.value; });
+          confirmButton.addEventListener('click', function() {
+            var profile = globalUsers.filter(function(item) { return item.userId === selector.value; })[0];
+            if (!profile) return;
+            selector.disabled = true;
+            confirmButton.disabled = true;
+            confirmButton.textContent = 'Validando perfil...';
+            google.script.run
+              .withSuccessHandler(function(result) {
+                if (!result || result.status !== 'success') {
+                  confirmButton.disabled = false;
+                  selector.disabled = false;
+                  confirmButton.textContent = 'Ingresar';
+                  showError(result && result.message ? result.message : 'No se pudo guardar el perfil seleccionado.');
+                  return;
+                }
+                activateProfile(profile);
+              })
+              .withFailureHandler(function(error) {
+                confirmButton.disabled = false;
+                selector.disabled = false;
+                confirmButton.textContent = 'Ingresar';
+                showError('Error al validar el perfil: ' + (error && error.message ? error.message : error));
+              })
+              .saveModalUserProfile(profile.userId);
+          });
         })
         .withFailureHandler(function(error) {
           hideLoading();
-          showError('Error al obtener configuración inicial: ' + error.message);
+          showError('Error al validar el usuario: ' + (error && error.message ? error.message : error));
         })
-        .getInitialData();
+        .getModalIdentity();
     };
-
     function addRow() {
       rowCounter++;
       var rowId = 'row-' + rowCounter;
@@ -835,7 +900,7 @@
 
     function validateForm() {
       var rows = rowsContainer.querySelectorAll('.upload-row');
-      var allValid = true;
+      var allValid = rows.length > 0;
       var selectedUser = getSelectedUploadUser();
 
       if (!selectedUser) {
@@ -867,11 +932,12 @@
         }
       });
 
-      btnUpload.disabled = !allValid;
+      btnUpload.disabled = !modalIdentityReady || !modalOrdersReady || !allValid;
     }
 
     async function uploadAll() {
       var rows = Array.from(rowsContainer.querySelectorAll('.upload-row'));
+      if (btnUpload.disabled || !modalIdentityReady || !modalOrdersReady || rows.length === 0) return;
       var totalRows = rows.length;
       var successCounter = 0;
       var errorCounter = 0;

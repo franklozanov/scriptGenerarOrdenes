@@ -130,6 +130,18 @@ function setupAuditTrailTrigger() {
  * Para revertir al comportamiento legacy: cambiar USE_NEW_ROUTER = false en EventRouter.gs
  */
 function onEditInstalled(e) {
+  // Keep the identity index fresh in either router mode when Usuarios changes.
+  try {
+    if (e && e.range && e.range.getSheet().getName() === 'Usuarios') {
+      var editedSheet = e.range.getSheet();
+      var identitySs = editedSheet.getParent();
+      if (typeof invalidateModalIdentityCache_ === 'function' && identitySs) {
+        invalidateModalIdentityCache_(identitySs.getId());
+      }
+    }
+  } catch (cacheError) {
+    Logger.log('No se pudo invalidar índice de identidad: ' + cacheError.message);
+  }
   // === KILL SWITCH: Delegar al nuevo Event Router si está activado ===
   if (typeof USE_NEW_ROUTER !== 'undefined' && USE_NEW_ROUTER === true) {
     return runNewEventRouter(e);

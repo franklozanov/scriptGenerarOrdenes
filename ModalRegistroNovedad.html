@@ -58,10 +58,11 @@
   </style>
 </head>
 <body>
-  <div class="container" id="mainContainer" style="display: none;">
+  <div class="container" id="mainContainer">
     <div class="info">
       Registre una novedad operativa/calidad o avance el estado de una orden. Se guardará un historial automático para auditoría y KPIs de tiempos.
     </div>
+    <div id="loadStatus" class="info" role="status" aria-live="polite">Preparando formulario...</div>
 
     <form id="novedadForm">
       
@@ -134,7 +135,7 @@
       </div>
 
       <div class="button-group">
-        <button type="submit" class="btn btn-primary" id="btnSubmit">Guardar Registro</button>
+        <button type="submit" class="btn btn-primary" id="btnSubmit" disabled>Guardar Registro</button>
         <button type="button" class="btn btn-secondary" id="btnCancel">Cerrar</button>
       </div>
     </form>
@@ -148,93 +149,238 @@
   <?!= HtmlService.createHtmlOutputFromFile('GlobalScripts').getContent(); ?>
 
   <script>
-    var globalWebAppUrl = '';
-    var users = [];
     var ordenes = [];
-
     var subcategoriasMap = {};
+    var currentUserIdentityObj = null;
+    var ordersReady = false;
+    var ordersError = '';
+    var categoriesReady = false;
+    var categoriesError = '';
+    var identityReady = false;
+    var submitting = false;
+    var startedAt = Date.now();
+    var profileTimingRecorded = false;
+    var readyTimingRecorded = false;
 
     function initialize() {
-      google.script.run
-        .withSuccessHandler(function(map) {
-          subcategoriasMap = map || {};
-          populateCategorias();
-        })
-        .getNovedadesConfigMap();
-      google.script.run
-        .withSuccessHandler(function(data) {
-          if (data && data.webAppUrl) globalWebAppUrl = data.webAppUrl;
-          if (data && data.users) {
-            users = data.users;
-            
-            if (users.length === 0) {
-              hideLoading();
-              showError('No hay usuarios configurados.');
-              return;
-            }
-
-            function onUserValidated(userObj) {
-              window.currentUserIdentityObj = userObj;
-              var userContainer = document.getElementById('userContainer');
-              userContainer.innerHTML = '<label>Usuario Responsable</label>' +
-                '<div style="padding: 8px 12px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; color: #166534; font-weight: 500; font-size: 0.9em; display: flex; align-items: center; gap: 8px;">' +
-                '<span style="font-size: 1.2em;">👤</span>' +
-                '<span>Ingresaste como: <strong>' + userObj.nombreCompleto + '</strong></span>' +
-                '</div>';
-              
-              loadOrdenes();
-            }
-
-            var myEmail = data.activeEmail ? data.activeEmail.toLowerCase().trim() : "";
-            var matchedUsers = users.filter(function(u) { return u.email && u.email.toLowerCase().trim() === myEmail; });
-
-            if (matchedUsers.length === 1) {
-              onUserValidated(matchedUsers[0]);
-            } else if (matchedUsers.length > 1) {
-              if (data.savedProfileIdx !== undefined && data.savedProfileIdx !== null && matchedUsers[data.savedProfileIdx]) {
-                onUserValidated(matchedUsers[data.savedProfileIdx]);
-              } else {
-                 showError('Selección de múltiples perfiles no implementada en esta vista base. Hable con admin.');
-              }
-            } else {
-               document.body.innerHTML = '<div style="padding: 20px; text-align: center;">🚫 Acceso Denegado</div>';
-            }
-          }
-        })
-        .getInitialData('<?= typeof spreadsheetId !== "undefined" ? spreadsheetId : "" ?>');
-
       document.getElementById('btnCancel').addEventListener('click', function() {
         google.script.host.close();
       });
-
-      // Events
       document.getElementById('novedadForm').addEventListener('submit', handleSubmit);
       document.getElementById('noOrdenInput').addEventListener('input', handleOrdenInput);
       document.getElementById('categoria').addEventListener('change', handleCategoriaChange);
-      
-      const radios = document.querySelectorAll('input[name="tipoRegistro"]');
-      radios.forEach(r => r.addEventListener('change', toggleSections));
+      document.querySelectorAll('input[name="tipoRegistro"]').forEach(function(radio) {
+        radio.addEventListener('change', toggleSections);
+      });
+
+      document.getElementById('btnSubmit').disabled = true;
+      setLoadStatus('Verificando perfil...');
+      loadIdentity();
+    }
+
+    function loadIdentity() {
+      google.script.run
+        .withSuccessHandler(function(data) {
+          if (!data || data.status === 'error' || !Array.isArray(data.profiles) || !data.profiles.length) {
+            setIdentityError(data && data.message ? data.message : 'No se encontró un perfil habilitado para esta cuenta.');
+            return;
+          }
+
+          var profiles = data.profiles.filter(function(profile) {
+            return profile && profile.userId && profile.nombreCompleto;
+          });
+          if (!profiles.length) {
+            setIdentityError('No se recibió un perfil válido para esta cuenta.');
+            return;
+          }
+
+          var savedProfile = profiles.find(function(profile) {
+            return profile.userId === data.selectedUserId;
+          });
+          if (savedProfile) {
+            selectIdentity(savedProfile);
+          } else if (profiles.length === 1) {
+            selectIdentity(profiles[0]);
+          } else {
+            renderProfilePicker(profiles);
+          }
+        })
+        .withFailureHandler(function() {
+          setIdentityError('No se pudo verificar tu perfil. Reintenta abrir el formulario.');
+        })
+        .getModalIdentity();
+    }
+
+    function renderProfilePicker(profiles) {
+      var container = document.getElementById('userContainer');
+      container.textContent = '';
+
+      var label = document.createElement('label');
+      label.htmlFor = 'profileSelect';
+      label.textContent = 'Selecciona tu perfil responsable';
+
+      var row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:8px;';
+      var select = document.createElement('select');
+      select.id = 'profileSelect';
+      select.style.flex = '1';
+
+      var placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = 'Selecciona un perfil';
+      select.appendChild(placeholder);
+
+      profiles.forEach(function(profile) {
+        var option = document.createElement('option');
+        option.value = profile.userId;
+        option.textContent = profile.nombreCompleto + (profile.rol ? ' · ' + profile.rol : '');
+        select.appendChild(option);
+      });
+
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-secondary';
+      button.textContent = 'Confirmar';
+      button.addEventListener('click', function() {
+        var chosenProfile = profiles.find(function(profile) {
+          return profile.userId === select.value;
+        });
+        if (!chosenProfile) {
+          showError('Selecciona un perfil antes de continuar.');
+          return;
+        }
+
+        button.disabled = true;
+        google.script.run
+          .withSuccessHandler(function(result) {
+            button.disabled = false;
+            if (result && result.status === 'success') {
+              selectIdentity(chosenProfile);
+            } else {
+              showError(result && result.message ? result.message : 'No se pudo guardar el perfil seleccionado.');
+            }
+          })
+          .withFailureHandler(function() {
+            button.disabled = false;
+            showError('No se pudo guardar el perfil. Verifica tu conexión e inténtalo de nuevo.');
+          })
+          .saveModalUserProfile(chosenProfile.userId);
+      });
+
+      row.appendChild(select);
+      row.appendChild(button);
+      var help = document.createElement('div');
+      help.className = 'info';
+      help.textContent = 'Tu cuenta tiene más de un perfil habilitado. Confirma cuál debe quedar asociado al registro.';
+      container.appendChild(label);
+      container.appendChild(row);
+      container.appendChild(help);
+      updateSubmitState();
+    }
+
+    function selectIdentity(profile) {
+      currentUserIdentityObj = profile;
+      identityReady = true;
+      var container = document.getElementById('userContainer');
+      container.textContent = '';
+
+      var label = document.createElement('label');
+      label.textContent = 'Usuario Responsable';
+      var identity = document.createElement('div');
+      identity.style.cssText = 'padding:8px 12px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:6px;color:#166534;font-weight:500;font-size:.9em;';
+      identity.textContent = 'Ingresaste como: ' + profile.nombreCompleto;
+      container.appendChild(label);
+      container.appendChild(identity);
+
+      loadCategorias();
+      loadOrdenes();
+
+      if (!profileTimingRecorded) {
+        profileTimingRecorded = true;
+        console.info('[Novedad timing] profile_ms=' + (Date.now() - startedAt));
+      }
+      updateSubmitState();
+    }
+
+    function setIdentityError(message) {
+      var container = document.getElementById('userContainer');
+      container.textContent = '';
+      var error = document.createElement('div');
+      error.className = 'info';
+      error.style.color = '#b91c1c';
+      error.textContent = message;
+      container.appendChild(error);
+      setLoadStatus(message, true);
+      updateSubmitState();
+    }
+
+    function setLoadStatus(message, isError) {
+      var status = document.getElementById('loadStatus');
+      if (!status) return;
+      status.textContent = message || '';
+      status.style.color = isError ? '#b91c1c' : '';
+      status.classList.toggle('hidden', !message);
+    }
+
+    function loadCategorias() {
+      google.script.run
+        .withSuccessHandler(function(map) {
+          subcategoriasMap = map && typeof map === 'object' ? map : {};
+          populateCategorias();
+          categoriesReady = true;
+          categoriesError = '';
+          updateSubmitState();
+        })
+        .withFailureHandler(function() {
+          document.getElementById('categoria').innerHTML = '<option value="">Error al cargar categorías</option>';
+          categoriesError = 'No se pudieron cargar las categorías. Reintenta abrir el formulario.';
+          updateSubmitState();
+        })
+        .getNovedadesConfigMap();
     }
 
     function loadOrdenes() {
+      ordersReady = false;
+      ordersError = '';
+      updateSubmitState();
       google.script.run
         .withSuccessHandler(function(data) {
-          ordenes = data || [];
+          ordenes = Array.isArray(data) ? data : [];
           populateOrdenesDatalist();
-          hideLoading();
-          document.getElementById('mainContainer').style.display = 'block';
+          ordersReady = ordenes.length > 0;
+          ordersError = ordersReady ? '' : 'No hay órdenes disponibles para registrar.';
+          updateSubmitState();
         })
-        .withFailureHandler(function(error) {
-          showError('Error al cargar órdenes: ' + error.message);
-          hideLoading();
+        .withFailureHandler(function() {
+          ordersReady = false;
+          ordersError = 'No se pudieron cargar las órdenes. Verifica tu conexión e inténtalo de nuevo.';
+          updateSubmitState();
         })
         .getOrdenesParaNovedad();
+    }
+
+    function updateSubmitState() {
+      var isAvance = document.getElementById('tipoAvance').checked;
+      var ready = identityReady && ordersReady && (isAvance || categoriesReady) && !submitting;
+      document.getElementById('btnSubmit').disabled = !ready;
+      if (ready) {
+        if (!readyTimingRecorded) {
+          readyTimingRecorded = true;
+          console.info('[Novedad timing] ready_ms=' + (Date.now() - startedAt));
+        }
+        setLoadStatus('');
+      } else if (ordersError || (!isAvance && categoriesError)) {
+        setLoadStatus(ordersError || categoriesError, true);
+      } else if (!identityReady && !document.getElementById('loadStatus').textContent) {
+        setLoadStatus('Selecciona y confirma tu perfil para habilitar el registro.');
+      } else if (identityReady && (!ordersReady || (!isAvance && !categoriesReady)) && !ordersError && !(categoriesError && !isAvance)) {
+        setLoadStatus('Cargando datos del formulario...');
+      }
     }
 
     function populateOrdenesDatalist() {
       var datalist = document.getElementById('ordenesList');
       datalist.innerHTML = '';
-      
       ordenes.forEach(function(orden) {
         var option = document.createElement('option');
         option.value = orden.noOrden;
@@ -244,69 +390,64 @@
     }
 
     function handleOrdenInput() {
-      var val = document.getElementById('noOrdenInput').value;
-      var found = ordenes.find(o => o.noOrden === val);
-      if (found) {
-        document.getElementById('ordenCodigo').value = found.codigo;
-      } else {
-        document.getElementById('ordenCodigo').value = '';
-      }
+      var value = document.getElementById('noOrdenInput').value;
+      var found = ordenes.find(function(orden) { return orden.noOrden === value; });
+      document.getElementById('ordenCodigo').value = found ? found.codigo : '';
     }
 
     function populateCategorias() {
-      var catSelect = document.getElementById('categoria');
-      catSelect.innerHTML = '<option value="">Seleccione categoría</option>';
-      for (var cat in subcategoriasMap) {
+      var categorySelect = document.getElementById('categoria');
+      categorySelect.innerHTML = '<option value="">Seleccione categoría</option>';
+      Object.keys(subcategoriasMap).forEach(function(category) {
         var option = document.createElement('option');
-        option.value = cat;
-        option.textContent = cat;
-        catSelect.appendChild(option);
-      }
+        option.value = category;
+        option.textContent = category;
+        categorySelect.appendChild(option);
+      });
     }
 
     function handleCategoriaChange() {
-      var cat = document.getElementById('categoria').value;
-      var subSelect = document.getElementById('subcategoria');
-      
-      subSelect.innerHTML = '<option value="">Seleccione subcategoría</option>';
-      if (cat && subcategoriasMap[cat]) {
-        subSelect.disabled = false;
-        subcategoriasMap[cat].forEach(function(sub) {
+      var category = document.getElementById('categoria').value;
+      var subcategorySelect = document.getElementById('subcategoria');
+      subcategorySelect.innerHTML = '<option value="">Seleccione subcategoría</option>';
+      if (category && Array.isArray(subcategoriasMap[category])) {
+        subcategorySelect.disabled = false;
+        subcategoriasMap[category].forEach(function(subcategory) {
           var option = document.createElement('option');
-          option.value = sub;
-          option.textContent = sub;
-          subSelect.appendChild(option);
+          option.value = subcategory;
+          option.textContent = subcategory;
+          subcategorySelect.appendChild(option);
         });
       } else {
-        subSelect.disabled = true;
+        subcategorySelect.disabled = true;
       }
     }
 
     function toggleSections() {
       var isAvance = document.getElementById('tipoAvance').checked;
+      document.getElementById('sectionAvance').classList.toggle('active', isAvance);
+      document.getElementById('sectionNovedad').classList.toggle('active', !isAvance);
       if (isAvance) {
-        document.getElementById('sectionAvance').classList.add('active');
-        document.getElementById('sectionNovedad').classList.remove('active');
-        // Reset inputs from other side
         document.getElementById('categoria').value = '';
         handleCategoriaChange();
       } else {
-        document.getElementById('sectionAvance').classList.remove('active');
-        document.getElementById('sectionNovedad').classList.add('active');
         document.getElementById('proceso').value = '';
       }
+      updateSubmitState();
     }
 
-    function handleSubmit(e) {
-      e.preventDefault();
-      
-      var usuarioUserId = window.currentUserIdentityObj ? window.currentUserIdentityObj.userId : "";
+    function handleSubmit(event) {
+      event.preventDefault();
+      if (!identityReady || !ordersReady || (!document.getElementById('tipoAvance').checked && !categoriesReady) || submitting) {
+        showError('Espera a que terminen de cargar el perfil y los datos del formulario.');
+        return;
+      }
+
+      var usuarioUserId = currentUserIdentityObj ? currentUserIdentityObj.userId : '';
       var noOrden = document.getElementById('noOrdenInput').value;
       var codigo = document.getElementById('ordenCodigo').value;
-      
       var isAvance = document.getElementById('tipoAvance').checked;
       var tipoRegistro = isAvance ? 'Avance' : 'Novedad';
-      
       var categoria = document.getElementById('categoria').value;
       var subcategoria = document.getElementById('subcategoria').value;
       var proceso = document.getElementById('proceso').value;
@@ -314,13 +455,8 @@
 
       if (!usuarioUserId) return showError('Error de autenticación.');
       if (!noOrden || !codigo) return showError('Escriba y seleccione una orden válida de la lista sugerida.');
-
-      if (isAvance) {
-        if (!proceso) return showError('Seleccione una etapa de proceso.');
-      } else {
-        if (!categoria) return showError('Seleccione una categoría.');
-        if (!subcategoria) return showError('Seleccione una subcategoría.');
-      }
+      if (isAvance && !proceso) return showError('Seleccione una etapa de proceso.');
+      if (!isAvance && (!categoria || !subcategoria)) return showError('Seleccione una categoría y una subcategoría.');
 
       var params = {
         operation: 'registrarNovedad',
@@ -334,21 +470,26 @@
         comentario: comentario
       };
 
+      submitting = true;
+      updateSubmitState();
       showLoading('Registrando...');
-
       google.script.run
         .withSuccessHandler(function(result) {
           hideLoading();
+          submitting = false;
+          updateSubmitState();
           if (result && result.status === 'success') {
             showAlert(result.message, 'success');
             resetForm();
           } else {
-            showError('Error: ' + (result ? result.message : 'Desconocido'));
+            showError('Error: ' + (result && result.message ? result.message : 'No se pudo completar el registro.'));
           }
         })
-        .withFailureHandler(function(error) {
+        .withFailureHandler(function() {
           hideLoading();
-          showError('Error de servidor: ' + error.message);
+          submitting = false;
+          updateSubmitState();
+          showError('No se pudo completar el registro por un error del servidor. Inténtalo de nuevo.');
         })
         .procesarRegistroNovedad(params, usuarioUserId);
     }
@@ -360,7 +501,7 @@
       handleCategoriaChange();
       document.getElementById('proceso').value = '';
       document.getElementById('comentario').value = '';
-      loadOrdenes(); // Refresh list to avoid closed orders
+      loadOrdenes();
     }
 
     window.addEventListener('load', function() {
@@ -372,7 +513,6 @@
         minWidth: 500,
         minHeight: 600
       });
-    });
-  </script>
+    });  </script>
 </body>
 </html>
