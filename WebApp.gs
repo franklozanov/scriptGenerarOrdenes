@@ -120,10 +120,11 @@ function handlePrivilegedOperation_(params) {
   Logger.log("WebApp - UserID validado: " + callingUserId);
 
   if (operation === 'uploadDocument') {
-    if (!params.base64Data || !params.mimeType || !params.fileName || !params.referenceNo || !params.docType) {
+    var reutilizarArchivo = params.overwriteConfirmed === 'skipUpload';
+    if (!params.referenceNo || !params.docType || (!reutilizarArchivo && (!params.base64Data || !params.mimeType || !params.fileName))) {
       return { status: 'error', message: 'Faltan parámetros requeridos para subir documento.', diagnostic: 'MISSING_REQUIRED_PARAMS' };
     }
-    if (params.mimeType !== 'application/pdf') {
+    if (!reutilizarArchivo && params.mimeType !== 'application/pdf') {
       return { status: 'error', message: 'Solo se permiten archivos PDF.', diagnostic: 'INVALID_MIME_TYPE', receivedMimeType: params.mimeType };
     }
     return procesarSubidaDocumentoCentral(params.base64Data, params.mimeType, params.fileName, params.referenceNo, params.docType, params.overwriteConfirmed || false, callingUserId);

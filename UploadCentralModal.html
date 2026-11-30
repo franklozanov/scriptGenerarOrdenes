@@ -212,6 +212,12 @@
       word-wrap: break-word;
     }
 
+    .upload-row .retry-document-status {
+      display: block;
+      margin-top: 8px;
+      pointer-events: auto;
+    }
+
     .upload-row .error-message.active {
       display: block;
     }
@@ -864,6 +870,14 @@
       var errorCounter = 0;
       var completedCounter = 0;
 
+      function updateSummary() {
+        successCount.textContent = successCounter;
+        errorCount.textContent = errorCounter;
+        summaryMessage.textContent = errorCounter === 0
+          ? 'Todas las operaciones se completaron.'
+          : successCounter + ' operación(es) completada(s), ' + errorCounter + ' por resolver. Revise el estado de cada fila.';
+      }
+
       // Desactivar controles
       btnAdd.disabled = true;
       btnUpload.disabled = true;
@@ -885,7 +899,13 @@
       for (var i = 0; i < rows.length; i += PARALLEL_UPLOAD_LIMIT) {
         var batch = rows.slice(i, i + PARALLEL_UPLOAD_LIMIT);
         var batchPromises = batch.map(function(row, batchIndex) {
-          return uploadSingleRow(row, i + batchIndex, totalRows, function(success) {
+          return uploadSingleRow(row, i + batchIndex, totalRows, function(success, retrySucceeded) {
+            if (retrySucceeded) {
+              successCounter++;
+              errorCounter--;
+              updateSummary();
+              return;
+            }
             completedCounter++;
             if (success) {
               successCounter++;
@@ -908,18 +928,7 @@
       progressFill.style.width = '100%';
       progressText.textContent = 'Proceso finalizado';
 
-      // Mostrar resumen
-      successCount.textContent = successCounter;
-      errorCount.textContent = errorCounter;
-      
-      if (errorCounter === 0) {
-        summaryMessage.textContent = 'Todos los archivos han sido subidos exitosamente.';
-      } else if (successCounter === 0) {
-        summaryMessage.textContent = 'Ningún archivo pudo ser subido. Revise los errores indicados.';
-      } else {
-        summaryMessage.textContent = successCounter + ' archivo(s) subido(s) exitosamente, ' + errorCounter + ' con error(es).';
-      }
-      
+      updateSummary();
       summary.classList.add('active');
       progressContainer.classList.remove('active');
     }
@@ -1001,13 +1010,19 @@
             if (confirmOverwrite) {
               result = await uploadFileFromCache(cached, referenceNo, docType, true, selectedUser.userId);
             } else {
-              result = await uploadFileFromCache(cached, referenceNo, docType, 'skipUpload', selectedUser.userId);
+              result = await uploadFileFromCache(null, referenceNo, docType, 'skipUpload', selectedUser.userId);
             }
           }
         }
         
         console.log('Fila', index + 1, '/', total, '- Status:', result.status, '- Ref:', referenceNo);
         
+        if (result.diagnostic === 'DOCUMENT_STATUS_PENDING') {
+          showDocumentStatusRetry(errorContainer, statusIndicator, result.message, referenceNo, docType, selectedUser.userId, callback);
+          callback(false);
+          return;
+        }
+
         if (result.status === 'success' || result.status === 'skipped') {
           if (action === 'eliminar') {
              statusIndicator.textContent = '✅ Eliminado';
@@ -1040,12 +1055,50 @@
       }
     }
 
+    function showDocumentStatusRetry(errorContainer, statusIndicator, message, referenceNo, docType, userId, callback) {
+      statusIndicator.textContent = 'Estado por actualizar';
+      statusIndicator.className = 'status-indicator error';
+      errorContainer.classList.add('active');
+
+      var detail = document.createElement('span');
+      detail.textContent = message;
+      var retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'retry-document-status';
+      retry.textContent = 'Reintentar actualización';
+      errorContainer.append(detail, retry);
+
+      retry.addEventListener('click', async function() {
+        retry.disabled = true;
+        detail.textContent = 'Actualizando estado...';
+        try {
+          var result = await uploadFileFromCache(null, referenceNo, docType, 'skipUpload', userId);
+          if (result.status === 'success') {
+            statusIndicator.textContent = 'Completado';
+            statusIndicator.className = 'status-indicator success';
+            errorContainer.textContent = '';
+            errorContainer.classList.remove('active');
+            callback(true, true);
+            return;
+          }
+          detail.textContent = result.message || 'No se pudo actualizar el estado.';
+          if (result.diagnostic === 'DOCUMENT_NOT_FOUND') {
+            retry.remove();
+            return;
+          }
+        } catch (error) {
+          detail.textContent = error.message;
+        }
+        retry.disabled = false;
+      });
+    }
+
     /**
-     * Sube un archivo usando datos del cache (sin leer de nuevo).
-     * @param {Object} cached - Datos del cache { file, base64Content, metadata }
+     * Sube un archivo usando el cache o actualiza el estado del archivo existente.
+     * @param {?Object} cached - Datos del archivo, o null para reutilizar el PDF guardado
      * @param {string} referenceNo - Número de referencia
      * @param {string} docType - Tipo de documento
-     * @param {boolean} overwriteConfirmed - Si se confirmó sobrescritura
+     * @param {boolean|string} overwriteConfirmed - Confirma reemplazo o solicita reutilizar el PDF
      * @param {string} userId - ID del usuario
      * @returns {Promise<Object>}
      */
@@ -1060,19 +1113,23 @@
           return;
         }
         
+        var payload = {
+          operation: 'uploadDocument',
+          referenceNo: referenceNo,
+          docType: docType,
+          overwriteConfirmed: overwriteConfirmed,
+          userId: userId
+        };
+        if (cached) {
+          payload.base64Data = cached.base64Content;
+          payload.mimeType = cached.metadata.type;
+          payload.fileName = cached.metadata.name;
+        }
+
         fetch(globalWebAppUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain' },
-          body: JSON.stringify({
-            operation: 'uploadDocument',
-            base64Data: cached.base64Content,
-            mimeType: cached.metadata.type,
-            fileName: cached.metadata.name,
-            referenceNo: referenceNo,
-            docType: docType,
-            overwriteConfirmed: overwriteConfirmed,
-            userId: userId
-          })
+          body: JSON.stringify(payload)
         })
         .then(function(response) {
           return response.json();

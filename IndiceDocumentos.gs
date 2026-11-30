@@ -74,19 +74,13 @@ var IndiceDocs = {
 
   /**
    * Lista los PDFs de una carpeta y los mapea a [tipo, clave, fileId, nombre, fecha].
-   * Deduplica por clave (conserva el primero). Tolera folderId vacío o inválido.
+   * Deduplica por clave (conserva el primero). Un error de acceso aborta el refresco.
    */
   _listarCarpeta: function(folderId, tipo) {
     var filas = [];
     if (!folderId) return filas;
 
-    var folder;
-    try {
-      folder = DriveApp.getFolderById(folderId);
-    } catch (e) {
-      Logger.log('IndiceDocs: carpeta ' + tipo + ' (' + folderId + ') inválida: ' + e.message);
-      return filas;
-    }
+    var folder = DriveApp.getFolderById(folderId);
 
     var vistas = {};
     var ahora = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
@@ -105,8 +99,7 @@ var IndiceDocs = {
 
   /**
    * Reconstruye el índice completo desde las dos carpetas de Drive.
-   * A ~300 archivos toma segundos. Escritura atómica (clear + un solo setValues)
-   * protegida por lock para que un lector concurrente no vea el índice a medias.
+   * El lock se comparte con las cargas y eliminaciones de documentos.
    *
    * @returns {{oa:number, coa:number}} Conteo indexado por tipo.
    */
@@ -117,13 +110,7 @@ var IndiceDocs = {
       return { oa: -1, coa: -1 };
     }
     try {
-      var config;
-      try {
-        config = getPrintConfig_();
-      } catch (e) {
-        Logger.log('IndiceDocs: no se pudo leer getPrintConfig_: ' + e.message);
-        config = { DOC_ORDENES: '', DOC_ANALISIS: '' };
-      }
+      var config = getPrintConfig_();
 
       var filasOA = this._listarCarpeta(config.DOC_ORDENES, 'OA');
       var filasCOA = this._listarCarpeta(config.DOC_ANALISIS, 'COA');
@@ -137,6 +124,7 @@ var IndiceDocs = {
         sh.getRange(2, 1, todas.length, 5).setValues(todas);
       }
 
+      SpreadsheetApp.flush();
       PropertiesService.getScriptProperties().setProperty(
         this.PROP_LAST_REFRESH,
         Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss')
@@ -186,19 +174,29 @@ var IndiceDocs = {
    */
   agregar: function(tipo, fileId, nombre) {
     var clave = normalizarClaveDoc_(nombre);
-    if (clave === '' || (tipo !== 'OA' && tipo !== 'COA')) return;
-
-    var idx = this.cargar();
-    if (idx[tipo][clave] !== undefined) {
-      // Ya existe la clave: solo refrescamos el fileId en memoria (evita fila duplicada).
-      idx[tipo][clave] = fileId;
-      return;
+    if (clave === '' || !fileId || (tipo !== 'OA' && tipo !== 'COA')) {
+      throw new Error('No se puede indexar un documento sin tipo, clave o ID válido.');
     }
 
     var sh = this._obtenerHoja();
+    var last = sh.getLastRow();
     var ahora = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
-    sh.appendRow([tipo, clave, fileId, nombre, ahora]);
-    idx[tipo][clave] = fileId; // mantener el memo sincronizado
+    var fila = [tipo, clave, fileId, nombre, ahora];
+
+    if (last >= 2) {
+      var data = sh.getRange(2, 1, last - 1, 3).getValues();
+      // cargar() conserva la última entrada si quedó una clave duplicada.
+      for (var i = data.length - 1; i >= 0; i--) {
+        if (data[i][0] === tipo && String(data[i][1]) === clave) {
+          if (data[i][2] !== fileId) sh.getRange(i + 2, 1, 1, 5).setValues([fila]);
+          this.invalidarMem();
+          return;
+        }
+      }
+    }
+
+    sh.appendRow(fila);
+    this.invalidarMem();
   },
 
   /**

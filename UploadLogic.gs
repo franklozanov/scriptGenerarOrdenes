@@ -130,16 +130,20 @@ function getOrdersData() {
  * @param {string} mimeType - Tipo MIME del archivo
  * @param {string} fileName - Nombre del archivo
  * @param {string} referenceNo - Número de referencia (NoOrden o NoAnalisis)
- * @param {string} docType - Tipo de documento ("Orden de Acondicionamiento" o "Registro de Inspeccion Base")
- * @param {boolean} overwriteConfirmed - Indica si el usuario confirmó la sobrescritura del archivo existente
+ * @param {string} docType - Tipo de documento ("Orden de Acondicionamiento" o "Certificado de Analisis")
+ * @param {boolean|string} overwriteConfirmed - Confirma reemplazo o solicita reutilizar el PDF existente
  * @param {string} actingUserId - UserID del usuario que ejecuta la acción
  * @returns {Object} Resultado de la operación con status y mensaje
  */
 function procesarSubidaDocumentoCentral(base64Data, mimeType, fileName, referenceNo, docType, overwriteConfirmed, actingUserId) {
+  var lock = LockService.getScriptLock();
   try {
-    // Validación de seguridad: solo permitir PDF
-    if (mimeType !== 'application/pdf') {
+    var reutilizarArchivo = overwriteConfirmed === 'skipUpload';
+    if (!reutilizarArchivo && mimeType !== 'application/pdf') {
       return { status: 'error', message: 'Solo se permiten archivos PDF.' };
+    }
+    if (!lock.tryLock(30000)) {
+      return { status: 'error', message: 'Hay otra actualización de documentos en curso. Intente de nuevo.', diagnostic: 'DOCUMENT_LOCK_TIMEOUT' };
     }
 
     var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -154,9 +158,8 @@ function procesarSubidaDocumentoCentral(base64Data, mimeType, fileName, referenc
     var headers = data[0]; // La primera fila son los encabezados
     
     // Mapeo de columnas por nombre de encabezado (base-1 para getRange)
-    var colEstadoDocumentosIdx = getColumnIndexByName(headers, 'EstadoDocumentos', false);
-    var colNoOrdenIdx = getColumnIndexByName(headers, 'NoOrden', true);
-    var colNoAnalisisIdx = getColumnIndexByName(headers, 'NoAnalisis', false);
+    getColumnIndexByNameCaseInsensitive(headers, 'EstadoDocumentos', true);
+    getColumnIndexByName(headers, 'NoOrden', true);
     
     // Determinar la columna objetivo según docType (para búsqueda en array data)
     var targetColName = "";
@@ -247,68 +250,56 @@ function procesarSubidaDocumentoCentral(base64Data, mimeType, fileName, referenc
     // Manejo de Históricos (Sobreescritura segura)
     var targetFileName = referenceNo + ".pdf";
     var existingFiles = folder.getFilesByName(targetFileName);
-    var archivoReemplazado = false;
-    var skipUpload = false;
-    var fileUrl = "";
-    var docFileId = "";
+    var archivosAnteriores = [];
+    var docFileId;
     
-    // Verificar si el archivo ya existe
-    if (existingFiles.hasNext()) {
-      Logger.log("Archivo ya existe: " + targetFileName);
-      
-      if (overwriteConfirmed === 'skipUpload') {
-        // Usuario canceló reemplazo - solo actualizar estado sin tocar archivo
-        Logger.log("Usuario canceló reemplazo. Actualizando estado sin modificar archivo.");
-        var existingFile = existingFiles.next();
-        fileUrl = existingFile.getUrl();
-        docFileId = existingFile.getId();
-        skipUpload = true;
-      } else if (!overwriteConfirmed) {
-        // Retornar status 'exists' para que el frontend pida confirmación
-        Logger.log("Retornando status 'exists' para pedir confirmación al usuario");
-        return { status: 'exists', fileName: targetFileName, rowIdx: targetRowIndices[0] };
-      } else {
-        // Si overwriteConfirmed es true, proceder con el reemplazo
-        while (existingFiles.hasNext()) {
-          var oldFile = existingFiles.next();
-          Logger.log("Enviando a papelera el archivo existente: " + oldFile.getName());
-          oldFile.setTrashed(true); // Enviar a papelera para cumplimiento de auditoría
-          archivoReemplazado = true;
-        }
+    if (reutilizarArchivo) {
+      if (!existingFiles.hasNext()) {
+        return { status: 'error', message: 'El PDF guardado ya no está en Drive. Cárguelo de nuevo.', diagnostic: 'DOCUMENT_NOT_FOUND' };
       }
-    }
-
-    // Subir archivo solo si no se saltó la subida
-    if (!skipUpload) {
-      // Decodificar base64 y crear el archivo
+      var existingFile = existingFiles.next();
+      if (existingFile.getMimeType() !== MimeType.PDF) {
+        return { status: 'error', message: 'El archivo guardado no es un PDF válido. Reemplácelo por el PDF correcto.', diagnostic: 'INVALID_MIME_TYPE' };
+      }
+      docFileId = existingFile.getId();
+    } else {
+      if (existingFiles.hasNext() && !overwriteConfirmed) {
+        return { status: 'exists', fileName: targetFileName, rowIdx: targetRowIndices[0] };
+      }
+      while (existingFiles.hasNext()) {
+        archivosAnteriores.push(existingFiles.next());
+      }
       var decodedData = Utilities.base64Decode(base64Data);
       var blob = Utilities.newBlob(decodedData, mimeType, targetFileName);
-      var newFile = folder.createFile(blob);
-      fileUrl = newFile.getUrl();
-      docFileId = newFile.getId();
+      docFileId = folder.createFile(blob).getId();
+      archivosAnteriores.forEach(function(file) {
+        file.setTrashed(true);
+      });
     }
 
-    // [ÍNDICE] Reflejar el doc en el índice ANTES de revalidar, para que
-    // actualizarEstadoDocumentosEnHoja lo vea de inmediato (cierra la ventana de staleness).
     try {
       var tipoIdx = (folderKey === 'DOC_ORDENES') ? 'OA' : 'COA';
-      if (docFileId) IndiceDocs.agregar(tipoIdx, docFileId, targetFileName);
-    } catch (idxErr) {
-      Logger.log('IndiceDocs.agregar falló (no crítico): ' + idxErr.message);
-    }
-
-    // Actualizar estado consolidado para TODAS las filas afectadas
-    for (var j = 0; j < targetRowIndices.length; j++) {
-      actualizarEstadoDocumentosEnHoja(sheetOrdenes, targetRowIndices[j], headers);
+      IndiceDocs.agregar(tipoIdx, docFileId, targetFileName);
+      for (var j = 0; j < targetRowIndices.length; j++) {
+        actualizarEstadoDocumentosEnHoja(sheetOrdenes, targetRowIndices[j], headers);
+      }
+      SpreadsheetApp.flush();
+    } catch (statusError) {
+      Logger.log('Error al actualizar EstadoDocumentos para ' + docType + ' ' + referenceNo + ': ' + statusError.message);
+      return {
+        status: 'error',
+        diagnostic: 'DOCUMENT_STATUS_PENDING',
+        message: 'Archivo guardado. Falta actualizar el estado.'
+      };
     }
 
     // Auditoría obligatoria
     var userIdentity = getUserIdentityStringByUserId_(actingUserId);
     var logMessage = "";
     
-    if (skipUpload) {
-      logMessage = "Se actualizó el estado a 'Cargado' para '" + docType + "' (ref: " + referenceNo + ") sin modificar el archivo existente";
-    } else if (archivoReemplazado) {
+    if (reutilizarArchivo) {
+      logMessage = "Se actualizó EstadoDocumentos para '" + docType + "' (ref: " + referenceNo + ") usando el PDF existente";
+    } else if (archivosAnteriores.length > 0) {
       logMessage = "Se REEMPLAZÓ el documento tipo '" + docType + "' para la referencia " + referenceNo + " desde el modal centralizado";
     } else {
       logMessage = "Se subió el documento tipo '" + docType + "' para la referencia " + referenceNo + " desde el modal centralizado";
@@ -321,6 +312,8 @@ function procesarSubidaDocumentoCentral(base64Data, mimeType, fileName, referenc
   } catch (e) {
     Logger.log("Error en procesarSubidaDocumentoCentral: " + e.message);
     return { status: 'error', message: "Error interno del servidor: " + e.message };
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
   }
 }
 
@@ -333,7 +326,11 @@ function procesarSubidaDocumentoCentral(base64Data, mimeType, fileName, referenc
  * @returns {Object} Resultado
  */
 function eliminarDocumentoCentral(referenceNo, docType, actingUserId) {
+  var lock = LockService.getScriptLock();
   try {
+    if (!lock.tryLock(30000)) {
+      return { status: 'error', message: 'Hay otra actualización de documentos en curso. Intente de nuevo.', diagnostic: 'DOCUMENT_LOCK_TIMEOUT' };
+    }
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheetOrdenes = ss.getSheetByName('Ordenes');
     if (!sheetOrdenes) throw new Error("La hoja 'Ordenes' no existe.");
@@ -415,11 +412,14 @@ function eliminarDocumentoCentral(referenceNo, docType, actingUserId) {
       var userIdentity = getUserIdentityStringByUserId_(actingUserId);
       logChange('ELIMINA_DOCUMENTO', "Se eliminó el documento tipo '" + docType + "' para la referencia " + referenceNo + " desde el modal centralizado", userIdentity);
       
+      SpreadsheetApp.flush();
       return { status: 'success', message: 'Documento eliminado exitosamente.' };
     } else {
       return { status: 'error', message: 'El documento no se encontró en Drive.' };
     }
   } catch (e) {
     return { status: 'error', message: e.message };
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
   }
 }
